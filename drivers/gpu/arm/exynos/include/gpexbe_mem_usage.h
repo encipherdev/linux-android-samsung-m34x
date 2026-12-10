@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+
+/*
+ * (C) COPYRIGHT 2021 Samsung Electronics Inc. All rights reserved.
+ *
+ * This program is free software and is provided to you under the terms of the
+ * GNU General Public License version 2 as published by the Free Software
+ * Foundation, and any use by you of this program is subject to the terms
+ * of such GNU licence.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, you can access it online at
+ * http://www.gnu.org/licenses/gpl-2.0.html.
+ */
+
+#ifndef _GPEXBE_MEM_USAGE_H_
+#define _GPEXBE_MEM_USAGE_H_
+
+#include <linux/types.h>
+
+struct gpex_mem_usage_ops {
+	ssize_t (*show_gpu_memory)(char *buf, size_t max_size);
+	int (*get_total_used_pages)(bool print_all);
+};
+
+void gpexbe_mem_usage_set_ops(const struct gpex_mem_usage_ops *ops);
+
+/**
+ * gpexbe_mem_usage_init() - initializes mem usage monitoring module
+ *
+ * Return: 0 on successs
+ * Return: 0 on success
+ */
+int gpexbe_mem_usage_init(void);
+
+/**
+ * gpexbe_mem_usage_term() - terminates mem usage monitoring module
+ */
+void gpexbe_mem_usage_term(void);
+
+#endif /* _GPEXBE_MEM_USAGE_H_ */

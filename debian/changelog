@@ -1,0 +1,5 @@
+linux-android-samsung-m34x (5.10.274-1) unstable; urgency=medium
+
+  * Initial Droidian kernel package for Samsung Galaxy M34 5G (m34x)
+
+ -- encipherdev <encipherdev@users.noreply.github.com>  Thu, 10 Dec 2026 16:13:50 +0000

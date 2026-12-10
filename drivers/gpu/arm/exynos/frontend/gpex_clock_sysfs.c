@@ -1,0 +1,647 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+
+/*
+ * (C) COPYRIGHT 2021 Samsung Electronics Inc. All rights reserved.
+ *
+ * This program is free software and is provided to you under the terms of the
+ * GNU General Public License version 2 as published by the Free Software
+ * Foundation, and any use by you of this program is subject to the terms
+ * of such GNU licence.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, you can access it online at
+ * http://www.gnu.org/licenses/gpl-2.0.html.
+ */
+
+#include <linux/kernel.h>
+
+#include <gpex_clock.h>
+#include <gpex_pm.h>
+#include <gpex_dvfs.h>
+#include <gpex_utils.h>
+#include <gpex_clboost.h>
+
+#include "gpex_clock_internal.h"
+#include <linux/exynos/s5e8825_clk_gpu.h>
+
+static struct _clock_info *clk_info;
+#include <linux/workarounds.h>
+#include <linux/binfmts.h>
+static int gpu_unlock = 0;
+static int gpu_clklck = 0;
+
+static bool gpu_max_freq_write_blocked(void)
+{
+	return task_controls_frequencies_with_throttlers_protection(current, !gpu_unlock);
+}
+
+void gpex_reset_user_max_lock(void)
+{
+	if (!gpu_unlock) {
+		clk_info->user_max_lock_input = 0;
+		gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, SYSFS_LOCK, 0);
+	}
+}
+
+static bool gpu_clock_lock_blocks_current(void)
+{
+	return gpu_clklck && gpu_max_freq_write_blocked();
+}
+
+/*************************************
+ * sysfs node functions
+ *************************************/
+GPEX_STATIC ssize_t show_clock(char *buf)
+{
+	ssize_t len = 0;
+	int clock = 0;
+
+	gpex_pm_lock();
+	if (gpex_pm_get_status(false))
+		clock = gpex_clock_get_clock_slow();
+	gpex_pm_unlock();
+
+	len += snprintf(buf + len, PAGE_SIZE - len, "%d", clock);
+
+	return gpex_utils_sysfs_endbuf(buf, len);
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_clock)
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_clock)
+
+GPEX_STATIC ssize_t set_clock(const char *buf, size_t count)
+{
+	unsigned int clk = 0;
+	int ret;
+
+	if (gpu_max_freq_write_blocked())
+		return count;
+
+	ret = kstrtoint(buf, 0, &clk);
+	if (ret) {
+		GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid value\n", __func__);
+		return -ENOENT;
+	}
+
+	if (clk == 0) {
+		gpex_dvfs_enable();
+	} else {
+		gpex_dvfs_disable();
+		gpex_clock_set(clk);
+	}
+
+	return count;
+}
+CREATE_SYSFS_DEVICE_WRITE_FUNCTION(set_clock)
+
+GPEX_STATIC int gpu_get_asv_table(char *buf, size_t buf_size)
+{
+	int i = 0;
+	int len = 0;
+	int min_clock_idx = 0;
+
+	if (buf == NULL)
+		return 0;
+
+	len += snprintf(buf + len, buf_size - len, "GPU, vol\n");
+
+	min_clock_idx = gpex_clock_get_table_idx(clk_info->gpu_min_clock);
+
+	for (i = gpex_clock_get_table_idx(clk_info->gpu_max_clock); i <= min_clock_idx; i++) {
+		len += snprintf(buf + len, buf_size - len, "%d, %7d\n", clk_info->table[i].clock,
+				clk_info->table[i].voltage);
+	}
+
+	return len;
+}
+
+GPEX_STATIC ssize_t show_asv_table(char *buf)
+{
+	ssize_t ret = 0;
+
+	ret += gpu_get_asv_table(buf + ret, (size_t)PAGE_SIZE - ret);
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_asv_table)
+
+GPEX_STATIC ssize_t show_time_in_state(char *buf)
+{
+	ssize_t ret = 0;
+	int i;
+
+	gpex_clock_update_time_in_state(gpex_pm_get_status(true) * clk_info->cur_clock);
+
+	for (i = gpex_clock_get_table_idx(clk_info->gpu_min_clock);
+	     i >= gpex_clock_get_table_idx(clk_info->gpu_max_clock); i--) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d %llu %llu\n",
+				clk_info->table[i].clock, clk_info->table[i].time,
+				clk_info->table[i].time_busy / 100);
+	}
+
+	if (ret >= PAGE_SIZE - 1) {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_time_in_state)
+
+GPEX_STATIC ssize_t reset_time_in_state(const char *buf, size_t count)
+{
+	gpex_clock_init_time_in_state();
+
+	return count;
+}
+CREATE_SYSFS_DEVICE_WRITE_FUNCTION(reset_time_in_state)
+
+GPEX_STATIC ssize_t set_max_lock_dvfs(const char *buf, size_t count)
+{
+	int ret, clock = 0;
+
+	if (gpu_max_freq_write_blocked())
+		return count;
+
+	if (sysfs_streq("0", buf)) {
+		clk_info->user_max_lock_input = 0;
+		gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, SYSFS_LOCK, 0);
+	} else {
+		ret = kstrtoint(buf, 0, &clock);
+		if (ret) {
+			GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid value\n", __func__);
+			return -ENOENT;
+		}
+
+		clk_info->user_max_lock_input = clock;
+
+		clock = gpex_get_valid_gpu_clock(clock, false);
+
+		ret = gpex_clock_get_table_idx(clock);
+		if ((ret < gpex_clock_get_table_idx(gpex_clock_get_max_clock())) ||
+			(ret > gpex_clock_get_table_idx(gpex_clock_get_min_clock()))) {
+			GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid clock value (%d)\n", __func__,
+				clock);
+			return -ENOENT;
+		}
+
+		if (clock == gpex_clock_get_max_clock())
+			gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, SYSFS_LOCK, 0);
+		else
+			gpex_clock_lock_clock(GPU_CLOCK_MAX_LOCK, SYSFS_LOCK, clock);
+	}
+
+	return count;
+}
+CREATE_SYSFS_DEVICE_WRITE_FUNCTION(set_max_lock_dvfs)
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_max_lock_dvfs)
+
+GPEX_STATIC ssize_t set_gpu_clklck(const char *buf, size_t count)
+{
+	if (sysfs_streq("0", buf) || sysfs_streq("1", buf)) {
+		gpu_clklck = sysfs_streq("1", buf);
+		GPU_LOG(MALI_EXYNOS_INFO, "GPU clock locking %s\n", gpu_clklck ? "enabled" : "disabled");
+	} else {
+		return -EINVAL;
+	}
+	return count;
+}
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_gpu_clklck)
+
+GPEX_STATIC ssize_t get_gpu_clklck(char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", gpu_clklck);
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(get_gpu_clklck)
+
+GPEX_STATIC ssize_t set_gpu_unlock(const char *buf, size_t count)
+{
+	int ret;
+	int i;
+	bool enable;
+	int target_clock;
+
+	if (!sysfs_streq("0", buf) && !sysfs_streq("1", buf))
+		return -EINVAL;
+
+	enable = sysfs_streq("1", buf);
+	target_clock = enable ? gpex_clock_get_unlock_max_clock() :
+				gpex_clock_get_stock_max_clock();
+
+	for (i = 0; i < NUMBER_LOCK; i++) {
+		gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, i, 0);
+		gpex_clock_lock_clock(GPU_CLOCK_MIN_UNLOCK, i, 0);
+	}
+	clk_info->user_max_lock_input = 0;
+	clk_info->user_min_lock_input = 0;
+
+	ret = gpex_clock_set_runtime_max_clock(target_clock);
+	if (ret)
+		return ret;
+
+	gpu_unlock = enable;
+
+	return count;
+}
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_gpu_unlock)
+
+GPEX_STATIC ssize_t get_gpu_unlock(char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", gpu_unlock);
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(get_gpu_unlock)
+
+GPEX_STATIC ssize_t show_max_lock_dvfs(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int locked_clock = -1;
+	int user_locked_clock = -1;
+
+	gpex_dvfs_spin_lock(&flags);
+	locked_clock = clk_info->max_lock;
+	user_locked_clock = clk_info->user_max_lock_input;
+	gpex_dvfs_spin_unlock(&flags);
+
+	if (locked_clock > 0)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d / %d", locked_clock,
+				user_locked_clock);
+	else
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "-1");
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_max_lock_dvfs)
+
+GPEX_STATIC ssize_t show_gpu_clamp(char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(clk_info->gpu_clamp_input));
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_gpu_clamp)
+
+GPEX_STATIC ssize_t set_gpu_clamp(const char *buf, size_t count)
+{
+	int ret;
+	unsigned int clock = 0;
+	unsigned int requested_clock;
+
+	ret = kstrtouint(buf, 0, &clock);
+	if (ret) {
+		GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid value\n", __func__);
+		return -ENOENT;
+	}
+	if (clock > INT_MAX) {
+		GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid clock value (%u)\n", __func__,
+			clock);
+		return -ENOENT;
+	}
+
+	requested_clock = clock;
+
+	if (!clock) {
+		WRITE_ONCE(clk_info->gpu_clamp_input, clock);
+		gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, FC_LOCK, 0);
+		return count;
+	}
+
+	clock = gpex_get_valid_gpu_clock(clock, false);
+	if (gpex_clock_get_table_idx(clock) < 0) {
+		GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid clock value (%d)\n", __func__,
+			clock);
+		return -ENOENT;
+	}
+
+	WRITE_ONCE(clk_info->gpu_clamp_input, requested_clock);
+	gpex_clock_lock_clock(GPU_CLOCK_MAX_LOCK, FC_LOCK, clock);
+
+	return count;
+}
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_gpu_clamp)
+
+GPEX_STATIC ssize_t show_max_lock_dvfs_kobj(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int locked_clock = -1;
+
+	gpex_dvfs_spin_lock(&flags);
+	locked_clock = clk_info->max_lock;
+	gpex_dvfs_spin_unlock(&flags);
+
+	if (locked_clock > 0)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", locked_clock);
+	else
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", clk_info->gpu_max_clock);
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_max_lock_dvfs_kobj)
+
+GPEX_STATIC ssize_t set_min_lock_dvfs(const char *buf, size_t count)
+{
+	int ret, clock = 0;
+
+	if (gpu_clock_lock_blocks_current())
+		return count;
+
+	if (sysfs_streq("0", buf)) {
+		clk_info->user_min_lock_input = 0;
+		gpex_clock_lock_clock(GPU_CLOCK_MIN_UNLOCK, SYSFS_LOCK, 0);
+	} else {
+		ret = kstrtoint(buf, 0, &clock);
+		if (ret) {
+			GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid value\n", __func__);
+			return -ENOENT;
+		}
+
+		clk_info->user_min_lock_input = clock;
+
+		clock = gpex_get_valid_gpu_clock(clock, true);
+
+		ret = gpex_clock_get_table_idx(clock);
+		if ((ret < gpex_clock_get_table_idx(gpex_clock_get_max_clock())) ||
+			(ret > gpex_clock_get_table_idx(gpex_clock_get_min_clock()))) {
+			GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid clock value (%d)\n", __func__,
+				clock);
+			return -ENOENT;
+		}
+
+		if (clock > gpex_clock_get_max_clock_limit())
+			clock = gpex_clock_get_max_clock_limit();
+
+		if (clock == gpex_clock_get_min_clock())
+			gpex_clock_lock_clock(GPU_CLOCK_MIN_UNLOCK, SYSFS_LOCK, 0);
+		else
+			gpex_clock_lock_clock(GPU_CLOCK_MIN_LOCK, SYSFS_LOCK, clock);
+	}
+
+	return count;
+}
+CREATE_SYSFS_DEVICE_WRITE_FUNCTION(set_min_lock_dvfs)
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_min_lock_dvfs)
+
+GPEX_STATIC ssize_t show_min_lock_dvfs(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int locked_clock = -1;
+	int user_locked_clock = -1;
+
+	gpex_dvfs_spin_lock(&flags);
+	locked_clock = clk_info->min_lock;
+	user_locked_clock = clk_info->user_min_lock_input;
+	gpex_dvfs_spin_unlock(&flags);
+
+	if (locked_clock > 0)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d / %d", locked_clock,
+				user_locked_clock);
+	else
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "-1");
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_min_lock_dvfs)
+
+GPEX_STATIC ssize_t show_min_lock_dvfs_kobj(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int locked_clock = -1;
+
+	gpex_dvfs_spin_lock(&flags);
+	locked_clock = clk_info->min_lock;
+	gpex_dvfs_spin_unlock(&flags);
+
+	if (locked_clock > 0)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", locked_clock);
+	else
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", clk_info->gpu_min_clock);
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_min_lock_dvfs_kobj)
+
+GPEX_STATIC ssize_t set_mm_min_lock_dvfs(const char *buf, size_t count)
+{
+	int ret, clock = 0;
+
+	if (!gpu_clock_lock_blocks_current()) {
+		if (sysfs_streq("0", buf)) {
+			gpex_clock_lock_clock(GPU_CLOCK_MIN_UNLOCK, MM_LOCK, 0);
+		} else {
+			ret = kstrtoint(buf, 0, &clock);
+			if (ret) {
+				GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid value\n", __func__);
+				return -ENOENT;
+			}
+
+			clock = gpex_get_valid_gpu_clock(clock, true);
+
+			ret = gpex_clock_get_table_idx(clock);
+			if ((ret < gpex_clock_get_table_idx(gpex_clock_get_max_clock())) ||
+				(ret > gpex_clock_get_table_idx(gpex_clock_get_min_clock()))) {
+				GPU_LOG(MALI_EXYNOS_WARNING, "%s: invalid clock value (%d)\n", __func__,
+					clock);
+				return -ENOENT;
+			}
+
+			if (clock > gpex_clock_get_max_clock_limit())
+				clock = gpex_clock_get_max_clock_limit();
+
+			gpex_clboost_set_state(CLBOOST_DISABLE);
+
+			if (clock == gpex_clock_get_min_clock())
+				gpex_clock_lock_clock(GPU_CLOCK_MIN_UNLOCK, MM_LOCK, 0);
+			else
+				gpex_clock_lock_clock(GPU_CLOCK_MIN_LOCK, MM_LOCK, clock);
+		}
+	}
+
+	return count;
+}
+CREATE_SYSFS_KOBJECT_WRITE_FUNCTION(set_mm_min_lock_dvfs)
+
+GPEX_STATIC ssize_t show_mm_min_lock_dvfs(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int locked_clock = -1;
+
+	gpex_dvfs_spin_lock(&flags);
+	locked_clock = clk_info->min_lock;
+	gpex_dvfs_spin_unlock(&flags);
+
+	if (locked_clock > 0)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", locked_clock);
+	else
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d", gpex_clock_get_min_clock());
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_mm_min_lock_dvfs)
+
+GPEX_STATIC ssize_t show_max_lock_status(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int i;
+	int max_lock_status[NUMBER_LOCK];
+
+	gpex_dvfs_spin_lock(&flags);
+	for (i = 0; i < NUMBER_LOCK; i++)
+		max_lock_status[i] = clk_info->user_max_lock[i];
+	gpex_dvfs_spin_unlock(&flags);
+
+	for (i = 0; i < NUMBER_LOCK; i++)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "[%d:%d]", i, max_lock_status[i]);
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_max_lock_status)
+
+GPEX_STATIC ssize_t show_min_lock_status(char *buf)
+{
+	ssize_t ret = 0;
+	unsigned long flags;
+	int i;
+	int min_lock_status[NUMBER_LOCK];
+
+	gpex_dvfs_spin_lock(&flags);
+	for (i = 0; i < NUMBER_LOCK; i++)
+		min_lock_status[i] = clk_info->user_min_lock[i];
+	gpex_dvfs_spin_unlock(&flags);
+
+	for (i = 0; i < NUMBER_LOCK; i++)
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "[%d:%d]", i, min_lock_status[i]);
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_DEVICE_READ_FUNCTION(show_min_lock_status)
+
+GPEX_STATIC ssize_t show_gpu_freq_table(char *buf)
+{
+	ssize_t ret = 0;
+	int i = 0;
+
+	/* TODO: find a better way to make sure this table is initialized...
+	 * May be freq table should be initializesd even if DVFS is disabled?
+	 * */
+	if (!clk_info->table)
+		return ret;
+
+	for (i = gpex_clock_get_table_idx(clk_info->gpu_min_clock);
+	     i >= gpex_clock_get_table_idx(clk_info->gpu_max_clock); i--) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d ", clk_info->table[i].clock);
+	}
+
+	if (ret < PAGE_SIZE - 1) {
+		ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
+	} else {
+		buf[PAGE_SIZE - 2] = '\n';
+		buf[PAGE_SIZE - 1] = '\0';
+		ret = PAGE_SIZE - 1;
+	}
+
+	return ret;
+}
+CREATE_SYSFS_KOBJECT_READ_FUNCTION(show_gpu_freq_table)
+
+int gpex_clock_sysfs_init(struct _clock_info *_clk_info)
+{
+	clk_info = _clk_info;
+
+	gpu_unlock = clk_info->gpu_max_clock == clk_info->gpu_unlock_max_clock;
+
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD(clock, show_clock, set_clock);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD_RO(asv_table, show_asv_table);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD(time_in_state, show_time_in_state, reset_time_in_state);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD(dvfs_max_lock, show_max_lock_dvfs, set_max_lock_dvfs);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD(dvfs_min_lock, show_min_lock_dvfs, set_min_lock_dvfs);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD_RO(dvfs_max_lock_status, show_max_lock_status);
+	GPEX_UTILS_SYSFS_DEVICE_FILE_ADD_RO(dvfs_min_lock_status, show_min_lock_status);
+
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_max_clock, show_max_lock_dvfs_kobj,
+					  set_max_lock_dvfs);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_min_clock, show_min_lock_dvfs_kobj,
+					  set_min_lock_dvfs);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_mm_min_clock, show_mm_min_lock_dvfs,
+					  set_mm_min_lock_dvfs);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD_RO(gpu_clock, show_clock);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD_RO(gpu_freq_table, show_gpu_freq_table);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_unlock, get_gpu_unlock, set_gpu_unlock);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_clklck, get_gpu_clklck, set_gpu_clklck);
+
+	freq_control_register_enable_hook(gpex_reset_user_max_lock);
+	GPEX_UTILS_SYSFS_KOBJECT_FILE_ADD(gpu_clamp, show_gpu_clamp, set_gpu_clamp);
+
+	return 0;
+}
