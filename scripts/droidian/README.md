@@ -26,6 +26,7 @@ All fixes required to run Droidian (`api32` / Halium 12, Phosh) daily on `m34x` 
     nmcli connection up "Mobile Data"
     ```
 - **Phosh / dconf:** Ensures `/home/droidian/.config/dconf` exists with `32011:32011` ownership.
+- **Camera (`qt5-cameraplugin-aal`):** Diverts `/usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libgstcamerabin.so` out of Qt5's `mediaservice/` plugin directory so `droidian-camera` loads `libaalcamera.so` instead of `gstreamercamerabin`.
 
 ## 3. Preparing a Fresh Rootfs Image
 ```bash
